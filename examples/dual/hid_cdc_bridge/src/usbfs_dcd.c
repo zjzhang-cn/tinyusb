@@ -18,109 +18,129 @@
  */
 
 #include "tusb_option.h"
+#include "device/dcd.h"
+#include "usbfs_mini.h"
+#include "portable/wch/usbfs/wch_usbfs_reg.h"
 
+/* private defines */
+#define EP_MAX (8)
 
-  #include "device/dcd.h"
-  #include "usbfs_mini.h"
-  #include "portable/wch/ch32_usbfs_reg.h"
-
-  /* private defines */
-  #define EP_MAX         (8)
-
-  // EP3 IN buffer size. CH32V20x/V30x/F20x USBFS support full-speed iso packets up to 1023 B on
-  // endpoint 3 (every other endpoint is 64 B); those parts set CH32_USBFS_EP3_1023_BUFSIZE in
-  // ch32_usbfs_reg.h. V103/X035/CH58x cap every endpoint at 64 B. Overridable per project.
-  #ifndef CFG_TUD_WCH_USBFS_EP3_BUFSIZE
-    #ifdef CH32_USBFS_EP3_1023_BUFSIZE
-      #define CFG_TUD_WCH_USBFS_EP3_BUFSIZE 1023
-    #else
-      #define CFG_TUD_WCH_USBFS_EP3_BUFSIZE 64
-    #endif
+// EP3 IN buffer size. CH32V20x/V30x/F20x USBFS support full-speed iso packets up to 1023 B on
+// endpoint 3 (every other endpoint is 64 B); those parts set CH32_USBFS_EP3_1023_BUFSIZE in
+// ch32_usbfs_reg.h. V103/X035/CH58x cap every endpoint at 64 B. Overridable per project.
+#ifndef CFG_TUD_WCH_USBFS_EP3_BUFSIZE
+  #ifdef CH32_USBFS_EP3_1023_BUFSIZE
+    #define CFG_TUD_WCH_USBFS_EP3_BUFSIZE 1023
+  #else
+    #define CFG_TUD_WCH_USBFS_EP3_BUFSIZE 64
   #endif
+#endif
 
-  // Struct-based EP register access (uniform layout). CH58X has a different register map and
-  // defines EP_DMA/EP_TX_LEN/EP_CTRL itself in ch32_usbfs_reg.h.
-  #if CFG_TUSB_MCU == OPT_MCU_CH583
-    // CH58X EP registers split into a low block (EP0-4) and a high block (EP5-7). Walk from each
-    // block's first slot by the 4-byte slot stride (pointer arithmetic off slot 0, so the unused
-    // ternary branch's index can't trip -Warray-bounds). EP4 has no DMA register of its own (it
-    // shares EP0's, slot 0) and is never written (see ep_shares_ep0_dma()).
-    #define EP_TX_LEN(ep) (*((ep) <= 4u ? &USBOTG_FS->EP_CTRL_0_4[0].T_LEN + (ep) * 4u \
-                                        : &USBOTG_FS->EP_CTRL_5_7[0].T_LEN + ((ep) - 5u) * 4u))
-    #define EP_CTRL(ep)   (*((ep) <= 4u ? &USBOTG_FS->EP_CTRL_0_4[0].CTRL  + (ep) * 4u \
-                                        : &USBOTG_FS->EP_CTRL_5_7[0].CTRL  + ((ep) - 5u) * 4u))
-    #define EP_DMA(ep)    (*((ep) <= 3u ? &USBOTG_FS->EP_DMA_0_3[0].DMA + (ep) * 2u \
-                             : (ep) == 4u ? &USBOTG_FS->EP_DMA_0_3[0].DMA \
-                                          : &USBOTG_FS->EP_DMA_5_7[0].DMA + ((ep) - 5u) * 2u))
-  #elif CFG_TUSB_MCU == OPT_MCU_CH32X035
-    // EP0-4 and EP5-7 are split, and EP4 has no DMA register
-    static inline volatile uint32_t* ch32_usbfs_ep_dma_reg(uint8_t ep) {
-      switch (ep) {
-        case 0: return &USBOTG_FS->UEP0_DMA;
-        case 1: return &USBOTG_FS->UEP1_DMA;
-        case 2: return &USBOTG_FS->UEP2_DMA;
-        case 3: return &USBOTG_FS->UEP3_DMA;
-        case 4: return &USBOTG_FS->UEP0_DMA;
-        case 5: return &USBOTG_FS->UEP5_DMA;
-        case 6: return &USBOTG_FS->UEP6_DMA;
-        default: return &USBOTG_FS->UEP7_DMA;
-      }
-    }
+// Struct-based EP register access (uniform layout). CH58X has a different register map and
+// defines EP_DMA/EP_TX_LEN/EP_CTRL itself in ch32_usbfs_reg.h.
+#if CFG_TUSB_MCU == OPT_MCU_CH583
+  // CH58X EP registers split into a low block (EP0-4) and a high block (EP5-7). Walk from each
+  // block's first slot by the 4-byte slot stride (pointer arithmetic off slot 0, so the unused
+  // ternary branch's index can't trip -Warray-bounds). EP4 has no DMA register of its own (it
+  // shares EP0's, slot 0) and is never written (see ep_shares_ep0_dma()).
+  #define EP_TX_LEN(ep) \
+    (*((ep) <= 4u ? &USBOTG_FS->EP_CTRL_0_4[0].T_LEN + (ep) * 4u : &USBOTG_FS->EP_CTRL_5_7[0].T_LEN + ((ep) - 5u) * 4u))
+  #define EP_CTRL(ep)                                                                                                  \
+    (*((ep) <= 4u ? &USBOTG_FS->EP_CTRL_0_4[0].CTRL + (ep) * 4u : &USBOTG_FS->EP_CTRL_5_7[0].CTRL + ((ep) - 5u) * 4u))
+  #define EP_DMA(ep)                                                     \
+    (*((ep) <= 3u   ? &USBOTG_FS->EP_DMA_0_3[0].DMA + (ep) * 2u          \
+       : (ep) == 4u ? &USBOTG_FS->EP_DMA_0_3[0].DMA                      \
+                    : &USBOTG_FS->EP_DMA_5_7[0].DMA + ((ep) - 5u) * 2u))
+#elif CFG_TUSB_MCU == OPT_MCU_CH32X035
+// EP0-4 and EP5-7 are split, and EP4 has no DMA register
+static inline volatile uint32_t *ch32_usbfs_ep_dma_reg(uint8_t ep) {
+  switch (ep) {
+    case 0:
+      return &USBOTG_FS->UEP0_DMA;
+    case 1:
+      return &USBOTG_FS->UEP1_DMA;
+    case 2:
+      return &USBOTG_FS->UEP2_DMA;
+    case 3:
+      return &USBOTG_FS->UEP3_DMA;
+    case 4:
+      return &USBOTG_FS->UEP0_DMA;
+    case 5:
+      return &USBOTG_FS->UEP5_DMA;
+    case 6:
+      return &USBOTG_FS->UEP6_DMA;
+    default:
+      return &USBOTG_FS->UEP7_DMA;
+  }
+}
 
     // There's a gap between EP4 and EP5 registers.
-    #define EP_DMA(ep)     (*ch32_usbfs_ep_dma_reg(ep))
-    #define EP_TX_LEN(ep)  ((&USBOTG_FS->UEP0_TX_LEN)[2 * (ep) + ((ep) > 4 ? 24 : 0)])
-    #define EP_CTRL(ep)    ((&USBOTG_FS->UEP0_CTRL_H)[2 * (ep) + ((ep) > 4 ? 24 : 0)])
-  #else
-    #define EP_DMA(ep)     ((&USBOTG_FS->UEP0_DMA)[ep])
-    #define EP_TX_LEN(ep)  ((&USBOTG_FS->UEP0_TX_LEN)[2 * ep])
-    #define EP_TX_CTRL(ep) ((&USBOTG_FS->UEP0_TX_CTRL)[4 * ep])
-    #define EP_RX_CTRL(ep) ((&USBOTG_FS->UEP0_RX_CTRL)[4 * ep])
-  #endif
+  #define EP_DMA(ep)    (*ch32_usbfs_ep_dma_reg(ep))
+  #define EP_TX_LEN(ep) ((&USBOTG_FS->UEP0_TX_LEN)[2 * (ep) + ((ep) > 4 ? 24 : 0)])
+  #define EP_CTRL(ep)   ((&USBOTG_FS->UEP0_CTRL_H)[2 * (ep) + ((ep) > 4 ? 24 : 0)])
+#else
+  #define EP_DMA(ep)     ((&USBOTG_FS->UEP0_DMA)[ep])
+  #define EP_TX_LEN(ep)  ((&USBOTG_FS->UEP0_TX_LEN)[2 * ep])
+  #define EP_TX_CTRL(ep) ((&USBOTG_FS->UEP0_TX_CTRL)[4 * ep])
+  #define EP_RX_CTRL(ep) ((&USBOTG_FS->UEP0_RX_CTRL)[4 * ep])
+#endif
 
 // Map generic TX/RX control values to split or combined endpoint control registers.
 // Combined: V103/CH58X/X035
 // Split: V20x/V307
 #ifdef CH32_USBFS_EP_CTRL_COMBINED
-  #ifndef EP_CTRL // parts with a custom register map (CH58X) define EP_CTRL directly in reg.h
-  #define EP_CTRL(ep) EP_TX_CTRL(ep) // UEPn_TX_CTRL field aliases the combined UEPn_CTRL register
+  #ifndef EP_CTRL                      // parts with a custom register map (CH58X) define EP_CTRL directly in reg.h
+    #define EP_CTRL(ep) EP_TX_CTRL(ep) // UEPn_TX_CTRL field aliases the combined UEPn_CTRL register
   #endif
 
-  static inline uint8_t ep_tx_to_comb(uint8_t v) {
-    uint8_t c = v & USBFS_EP_T_RES_MASK; // IN response: bits [1:0] in both encodings
-    if (v & USBFS_EP_T_TOG)      { c |= USBFS_EPC_T_TOG; }
-    if (v & USBFS_EP_T_AUTO_TOG) { c |= USBFS_EPC_AUTO_TOG; }
-    return c;
+static inline uint8_t ep_tx_to_comb(uint8_t v) {
+  uint8_t c = v & USBFS_EP_T_RES_MASK; // IN response: bits [1:0] in both encodings
+  if (v & USBFS_EP_T_TOG) {
+    c |= USBFS_EPC_T_TOG;
   }
-  static inline uint8_t ep_rx_to_comb(uint8_t v) {
-    uint8_t c = (uint8_t) ((v & USBFS_EP_R_RES_MASK) << USBFS_EPC_R_RES_SHIFT); // OUT response -> bits [3:2]
-    if (v & USBFS_EP_R_TOG)      { c |= USBFS_EPC_R_TOG; }
-    if (v & USBFS_EP_R_AUTO_TOG) { c |= USBFS_EPC_AUTO_TOG; }
-    return c;
+  if (v & USBFS_EP_T_AUTO_TOG) {
+    c |= USBFS_EPC_AUTO_TOG;
   }
-  // Set IN side (response/toggle/auto-tog), preserving the OUT response + OUT toggle.
-  static inline void ep_tx_ctrl_set(uint8_t ep, uint8_t v) {
-    EP_CTRL(ep) = (uint8_t) ((EP_CTRL(ep) & (USBFS_EPC_R_RES_MASK | USBFS_EPC_R_TOG)) | ep_tx_to_comb(v));
+  return c;
+}
+static inline uint8_t ep_rx_to_comb(uint8_t v) {
+  uint8_t c = (uint8_t)((v & USBFS_EP_R_RES_MASK) << USBFS_EPC_R_RES_SHIFT); // OUT response -> bits [3:2]
+  if (v & USBFS_EP_R_TOG) {
+    c |= USBFS_EPC_R_TOG;
   }
-  // Set OUT side, preserving the IN response + IN toggle.
-  static inline void ep_rx_ctrl_set(uint8_t ep, uint8_t v) {
-    EP_CTRL(ep) = (uint8_t) ((EP_CTRL(ep) & (USBFS_EPC_T_RES_MASK | USBFS_EPC_T_TOG)) | ep_rx_to_comb(v));
+  if (v & USBFS_EP_R_AUTO_TOG) {
+    c |= USBFS_EPC_AUTO_TOG;
   }
-  static inline void ep_tx_set_response(uint8_t ep, uint8_t res) {
-    EP_CTRL(ep) = (uint8_t) ((EP_CTRL(ep) & ~USBFS_EPC_T_RES_MASK) | (res & USBFS_EP_T_RES_MASK));
-  }
-  static inline void ep_rx_set_response(uint8_t ep, uint8_t res) {
-    EP_CTRL(ep) = (uint8_t) ((EP_CTRL(ep) & ~USBFS_EPC_R_RES_MASK) | ((res & USBFS_EP_R_RES_MASK) << USBFS_EPC_R_RES_SHIFT));
-  }
+  return c;
+}
+// Set IN side (response/toggle/auto-tog), preserving the OUT response + OUT toggle.
+static inline void ep_tx_ctrl_set(uint8_t ep, uint8_t v) {
+  EP_CTRL(ep) = (uint8_t)((EP_CTRL(ep) & (USBFS_EPC_R_RES_MASK | USBFS_EPC_R_TOG)) | ep_tx_to_comb(v));
+}
+// Set OUT side, preserving the IN response + IN toggle.
+static inline void ep_rx_ctrl_set(uint8_t ep, uint8_t v) {
+  EP_CTRL(ep) = (uint8_t)((EP_CTRL(ep) & (USBFS_EPC_T_RES_MASK | USBFS_EPC_T_TOG)) | ep_rx_to_comb(v));
+}
+static inline void ep_tx_set_response(uint8_t ep, uint8_t res) {
+  EP_CTRL(ep) = (uint8_t)((EP_CTRL(ep) & ~USBFS_EPC_T_RES_MASK) | (res & USBFS_EP_T_RES_MASK));
+}
+static inline void ep_rx_set_response(uint8_t ep, uint8_t res) {
+  EP_CTRL(ep) =
+    (uint8_t)((EP_CTRL(ep) & ~USBFS_EPC_R_RES_MASK) | ((res & USBFS_EP_R_RES_MASK) << USBFS_EPC_R_RES_SHIFT));
+}
 #else
-  static inline void ep_tx_ctrl_set(uint8_t ep, uint8_t v) { EP_TX_CTRL(ep) = v; }
-  static inline void ep_rx_ctrl_set(uint8_t ep, uint8_t v) { EP_RX_CTRL(ep) = v; }
-  static inline void ep_tx_set_response(uint8_t ep, uint8_t res) {
-    EP_TX_CTRL(ep) = (uint8_t) ((EP_TX_CTRL(ep) & ~USBFS_EP_T_RES_MASK) | res);
-  }
-  static inline void ep_rx_set_response(uint8_t ep, uint8_t res) {
-    EP_RX_CTRL(ep) = (uint8_t) ((EP_RX_CTRL(ep) & ~USBFS_EP_R_RES_MASK) | res);
-  }
+static inline void ep_tx_ctrl_set(uint8_t ep, uint8_t v) {
+  EP_TX_CTRL(ep) = v;
+}
+static inline void ep_rx_ctrl_set(uint8_t ep, uint8_t v) {
+  EP_RX_CTRL(ep) = v;
+}
+static inline void ep_tx_set_response(uint8_t ep, uint8_t res) {
+  EP_TX_CTRL(ep) = (uint8_t)((EP_TX_CTRL(ep) & ~USBFS_EP_T_RES_MASK) | res);
+}
+static inline void ep_rx_set_response(uint8_t ep, uint8_t res) {
+  EP_RX_CTRL(ep) = (uint8_t)((EP_RX_CTRL(ep) & ~USBFS_EP_R_RES_MASK) | res);
+}
 #endif
 
 // Hardware auto data-toggle flag. Parts whose AUTO_TOG is reliable OR it into the EP setup so the
@@ -177,30 +197,43 @@ static struct {
 // IN (TX) at +64; EP0 is half-duplex and reuses its OUT chunk for IN. On CH58X/X035, EP0/EP4 share
 // ep0_ep4_buffer and the regular endpoints use their own named buffer (see the struct above).
 #ifdef CH32_USBFS_EP4_SHARES_EP0
-static inline uint8_t* ep_buffer(uint8_t ep, uint8_t dir) {
+static inline uint8_t *ep_buffer(uint8_t ep, uint8_t dir) {
   switch (ep) {
-    case 1:  return data.buffer[0][dir];
-    case 2:  return data.buffer[1][dir];
-    case 3:  return data.buffer[2][dir];
-    case 4:  return data.ep4_buffer[dir];
-    case 5:  return data.buffer[3][dir];
-    case 6:  return data.buffer[4][dir];
-    default: return data.buffer[5][dir]; // ep == 7
+    case 1:
+      return data.buffer[0][dir];
+    case 2:
+      return data.buffer[1][dir];
+    case 3:
+      return data.buffer[2][dir];
+    case 4:
+      return data.ep4_buffer[dir];
+    case 5:
+      return data.buffer[3][dir];
+    case 6:
+      return data.buffer[4][dir];
+    default:
+      return data.buffer[5][dir]; // ep == 7
   }
 }
 
 static inline uint32_t ep_dma_addr(uint8_t ep) {
-  if (ep == 0 || ep == 4) { return (uint32_t) data.ep0_ep4_buffer; } // EP4 shares EP0's DMA
-  return (uint32_t) ep_buffer(ep, TUSB_DIR_OUT);
+  if (ep == 0 || ep == 4) {
+    return (uint32_t)data.ep0_ep4_buffer;
+  } // EP4 shares EP0's DMA
+  return (uint32_t)ep_buffer(ep, TUSB_DIR_OUT);
 }
 
-static inline uint8_t* ep_out_buf(uint8_t ep) {
-  if (ep == 0) { return data.ep0_buffer; }
+static inline uint8_t *ep_out_buf(uint8_t ep) {
+  if (ep == 0) {
+    return data.ep0_buffer;
+  }
   return ep_buffer(ep, TUSB_DIR_OUT);
 }
 
-static inline uint8_t* ep_in_buf(uint8_t ep) {
-  if (ep == 0) { return data.ep0_buffer; } // EP0 half-duplex: IN reuses OUT chunk
+static inline uint8_t *ep_in_buf(uint8_t ep) {
+  if (ep == 0) {
+    return data.ep0_buffer;
+  } // EP0 half-duplex: IN reuses OUT chunk
   return ep_buffer(ep, TUSB_DIR_IN);
 }
 
@@ -209,29 +242,35 @@ static inline bool ep_shares_ep0_dma(uint8_t ep) {
   return ep == 4;
 }
 #else
-static inline uint8_t* ep_buffer(uint8_t ep, uint8_t dir) {
+static inline uint8_t *ep_buffer(uint8_t ep, uint8_t dir) {
   #if CFG_TUD_WCH_USBFS_EP3_BUFSIZE > 64
-  if (ep == 3) { return dir == TUSB_DIR_IN ? data.ep3_buffer.in : data.ep3_buffer.out; }
-  if (ep > 3) { return data.buffer[ep - 1][dir]; }
+  if (ep == 3) {
+    return dir == TUSB_DIR_IN ? data.ep3_buffer.in : data.ep3_buffer.out;
+  }
+  if (ep > 3) {
+    return data.buffer[ep - 1][dir];
+  }
   #endif
   return data.buffer[ep][dir];
 }
 
 static inline uint32_t ep_dma_addr(uint8_t ep) {
-  return (uint32_t) ep_buffer(ep, TUSB_DIR_OUT);
+  return (uint32_t)ep_buffer(ep, TUSB_DIR_OUT);
 }
 
-static inline uint8_t* ep_out_buf(uint8_t ep) {
+static inline uint8_t *ep_out_buf(uint8_t ep) {
   return ep_buffer(ep, TUSB_DIR_OUT);
 }
 
-static inline uint8_t* ep_in_buf(uint8_t ep) {
-  if (ep == 0) { return ep_buffer(0, TUSB_DIR_OUT); } // EP0 half-duplex: IN reuses OUT chunk
+static inline uint8_t *ep_in_buf(uint8_t ep) {
+  if (ep == 0) {
+    return ep_buffer(0, TUSB_DIR_OUT);
+  } // EP0 half-duplex: IN reuses OUT chunk
   return ep_buffer(ep, TUSB_DIR_IN);
 }
 
 static inline bool ep_shares_ep0_dma(uint8_t ep) {
-  (void) ep;
+  (void)ep;
   return false;
 }
 #endif
@@ -292,8 +331,8 @@ static void update_out(uint8_t rhport, uint8_t ep, size_t rx_len) {
     if (ep == 0) {
       ep_rx_ctrl_set(0, USBFS_EP_R_RES_NAK | (data.ep0_tog ? USBFS_EP_R_TOG : 0));
     } else {
-      uint8_t rx_res =
-        data.isochronous[ep][TUSB_DIR_OUT] ? USBFS_EP_R_RES_NYET : (xfer->valid ? USBFS_EP_R_RES_ACK : USBFS_EP_R_RES_NAK);
+      uint8_t rx_res = data.isochronous[ep][TUSB_DIR_OUT] ? USBFS_EP_R_RES_NYET
+                                                          : (xfer->valid ? USBFS_EP_R_RES_ACK : USBFS_EP_R_RES_NAK);
       ep_rx_set_response(ep, rx_res);
     }
   }
@@ -301,8 +340,10 @@ static void update_out(uint8_t rhport, uint8_t ep, size_t rx_len) {
 
 static void reset_ep_ctrls(void) {
   for (uint8_t ep = 1; ep < EP_MAX; ep++) {
-    if (!ep_shares_ep0_dma(ep)) { EP_DMA(ep) = ep_dma_addr(ep); }
-    EP_TX_LEN(ep)  = 0;
+    if (!ep_shares_ep0_dma(ep)) {
+      EP_DMA(ep) = ep_dma_addr(ep);
+    }
+    EP_TX_LEN(ep) = 0;
     ep_tx_ctrl_set(ep, EP_T_AUTO_TOG | USBFS_EP_T_RES_NYET);
     ep_rx_ctrl_set(ep, EP_R_AUTO_TOG | USBFS_EP_R_RES_NYET);
   }
@@ -320,8 +361,8 @@ bool usbfs_dcd_init(uint8_t rhport, const tusb_rhport_init_t *rh_init) {
   USBOTG_FS->INT_EN = USBFS_INT_EN_BUS_RST | USBFS_INT_EN_TRANSFER | USBFS_INT_EN_SUSPEND;
 
   // setup endpoint 0 (also backs EP4's buffer on CH58X via the shared DMA region)
-  EP_DMA(0)     = ep_dma_addr(0);
-  EP_TX_LEN(0)  = 0;
+  EP_DMA(0)    = ep_dma_addr(0);
+  EP_TX_LEN(0) = 0;
   ep_tx_ctrl_set(0, USBFS_EP_T_RES_NAK);
   ep_rx_ctrl_set(0, USBFS_EP_R_RES_ACK);
 
@@ -347,49 +388,59 @@ void usbfs_dcd_int_handler(uint8_t rhport) {
   (void)rhport;
   uint8_t status = USBOTG_FS->INT_FG;
   if (status & USBFS_INT_FG_TRANSFER) {
-    uint8_t  int_st   = USBOTG_FS->INT_ST;
-    uint8_t  ep       = USBFS_INT_ST_MASK_UIS_ENDP(int_st);
-    uint8_t  token    = USBFS_INT_ST_MASK_UIS_TOKEN(int_st);
-    uint16_t rx_len   = USBOTG_FS->RX_LEN;
+    uint8_t  int_st = USBOTG_FS->INT_ST;
+    uint8_t  ep     = USBFS_INT_ST_MASK_UIS_ENDP(int_st);
+    uint8_t  token  = USBFS_INT_ST_MASK_UIS_TOKEN(int_st);
+    uint16_t rx_len = USBOTG_FS->RX_LEN;
 
     switch (token) {
       case PID_OUT: {
         // A lost ACK makes the host retry the previous DATA PID. Drop the duplicate before it
         // reaches the transfer state and before advancing the expected toggle. EP0 owns its
         // toggle in ep0_tog on every variant; isochronous endpoints are DATA0-only (no toggle).
-        if (!data.isochronous[ep][TUSB_DIR_OUT] && !(int_st & USBFS_INT_ST_TOG_OK)) { break; }
-        if (ep == 0) { data.ep0_tog = !data.ep0_tog; }
+        if (!data.isochronous[ep][TUSB_DIR_OUT] && !(int_st & USBFS_INT_ST_TOG_OK)) {
+          break;
+        }
+        if (ep == 0) {
+          data.ep0_tog = !data.ep0_tog;
+        }
 #ifdef CH32_USBFS_EP4_MANUAL_TOG
         // Advance the expected EP4 RX toggle after each accepted packet. Iso endpoints are DATA0-only,
-        if (ep == 4 && !data.isochronous[ep][TUSB_DIR_OUT]) { EP_CTRL(ep) ^= USBFS_EPC_R_TOG; }
+        if (ep == 4 && !data.isochronous[ep][TUSB_DIR_OUT]) {
+          EP_CTRL(ep) ^= USBFS_EPC_R_TOG;
+        }
 #endif
         update_out(rhport, ep, rx_len);
         break;
       }
 
       case PID_IN:
-        if (ep == 0) { data.ep0_tog = !data.ep0_tog; }
+        if (ep == 0) {
+          data.ep0_tog = !data.ep0_tog;
+        }
 #ifdef CH32_USBFS_EP4_MANUAL_TOG
         // Manual toggle: flip the TX toggle after each ACK'd IN packet for EP4.
         // Isochronous transfers are DATA0-only (no toggle), so leave iso endpoints alone.
-        if (ep == 4 && !data.isochronous[ep][TUSB_DIR_IN]) { EP_CTRL(ep) ^= USBFS_EPC_T_TOG; }
+        if (ep == 4 && !data.isochronous[ep][TUSB_DIR_IN]) {
+          EP_CTRL(ep) ^= USBFS_EPC_T_TOG;
+        }
 #endif
         update_in(rhport, ep, false);
         break;
 
       case PID_SETUP:
         // setup clears stall
-        data.ep0_tog  = true;
+        data.ep0_tog = true;
         ep_tx_ctrl_set(0, USBFS_EP_T_RES_NAK | USBFS_EP_T_TOG);
         // A new SETUP supersedes any control transfer still in flight; drop its stale EP0 state so a
         // spurious EP0 IN/OUT can't run update_in()/update_out() against the previous request.
         data.xfer[0][TUSB_DIR_OUT].valid = false;
         data.xfer[0][TUSB_DIR_IN].valid  = false;
 
-        uint8_t *ep0_out = ep_out_buf(0);
-        const tusb_control_request_t *setup = (const tusb_control_request_t *)ep0_out;
-        data.ep0_status_dir = (setup->wLength && setup->bmRequestType_bit.direction == TUSB_DIR_IN) ? TUSB_DIR_OUT
-                                                                                                    : TUSB_DIR_IN;
+        uint8_t                      *ep0_out = ep_out_buf(0);
+        const tusb_control_request_t *setup   = (const tusb_control_request_t *)ep0_out;
+        data.ep0_status_dir =
+          (setup->wLength && setup->bmRequestType_bit.direction == TUSB_DIR_IN) ? TUSB_DIR_OUT : TUSB_DIR_IN;
         // The first transaction of either the data or status stage always uses DATA1.
         ep_rx_ctrl_set(0, ((setup->wLength == 0) ? USBFS_EP_R_RES_ACK : USBFS_EP_R_RES_NAK) | USBFS_EP_R_TOG);
 
@@ -418,7 +469,7 @@ void usbfs_dcd_int_handler(uint8_t rhport) {
 #if CFG_TUSB_MCU == OPT_MCU_CH583
     // CH58x raises this single interrupt for both suspend and resume; MIS_ST's suspend bit tells
     // them apart (set while suspended, clear once resumed) so tud_resume_cb() actually fires.
-    dcd_event_t event = {.rhport = rhport,
+    dcd_event_t event = {.rhport   = rhport,
                          .event_id = (USBOTG_FS->MIS_ST & USBFS_MIS_ST_SUSPEND) ? DCD_EVENT_SUSPEND : DCD_EVENT_RESUME};
     dcd_event_handler(&event, true);
 #else
@@ -537,7 +588,9 @@ bool usbfs_dcd_edpt_iso_alloc(uint8_t rhport, uint8_t ep_addr, uint16_t largest_
   // larger mps rather than running off the end into the neighbouring endpoint's memory.
   uint16_t max_packet = 64;
 #if CFG_TUD_WCH_USBFS_EP3_BUFSIZE > 64
-  if (ep == 3 && dir == TUSB_DIR_IN) { max_packet = CFG_TUD_WCH_USBFS_EP3_BUFSIZE; }
+  if (ep == 3 && dir == TUSB_DIR_IN) {
+    max_packet = CFG_TUD_WCH_USBFS_EP3_BUFSIZE;
+  }
 #endif
   TU_VERIFY(largest_packet_size <= max_packet);
 
@@ -548,7 +601,7 @@ bool usbfs_dcd_edpt_iso_alloc(uint8_t rhport, uint8_t ep_addr, uint16_t largest_
 
 bool usbfs_dcd_edpt_iso_activate(uint8_t rhport, const tusb_desc_endpoint_t *desc_ep) {
   (void)rhport;
-  const uint8_t ep = tu_edpt_number(desc_ep->bEndpointAddress);
+  const uint8_t ep  = tu_edpt_number(desc_ep->bEndpointAddress);
   const uint8_t dir = tu_edpt_dir(desc_ep->bEndpointAddress);
 
   // a transfer armed before SET_INTERFACE survives to here (no dcd close on this port): drop the
@@ -575,7 +628,9 @@ bool usbfs_dcd_edpt_xfer(uint8_t rhport, uint8_t ep_addr, uint8_t *buffer, uint1
   usbfs_dcd_int_disable(rhport);
   // The status stage is opposite the data direction (or IN when there is no data) and always
   // uses DATA1. A zero-length data packet remains in the data direction and keeps its sequence.
-  if (ep == 0 && total_bytes == 0 && dir == data.ep0_status_dir) { data.ep0_tog = true; }
+  if (ep == 0 && total_bytes == 0 && dir == data.ep0_status_dir) {
+    data.ep0_tog = true;
+  }
 
   xfer->valid         = true;
   xfer->buffer        = buffer;
@@ -604,7 +659,7 @@ void usbfs_dcd_edpt_stall(uint8_t rhport, uint8_t ep_addr) {
     if (dir == TUSB_DIR_OUT) {
       ep_rx_ctrl_set(0, USBFS_EP_R_RES_STALL);
     } else {
-      EP_TX_LEN(0)  = 0;
+      EP_TX_LEN(0) = 0;
       ep_tx_ctrl_set(0, USBFS_EP_T_RES_STALL);
     }
   } else {
@@ -631,8 +686,8 @@ void usbfs_dcd_edpt_clear_stall(uint8_t rhport, uint8_t ep_addr) {
     // host times out (usbtest toggle test 29 clears the halt between bulk writes on an armed EP).
     if (dir == TUSB_DIR_OUT) {
       uint8_t res = data.xfer[ep][TUSB_DIR_OUT].valid
-                    ? (data.isochronous[ep][TUSB_DIR_OUT] ? USBFS_EP_R_RES_NYET : USBFS_EP_R_RES_ACK)
-                    : USBFS_EP_R_RES_NAK;
+                      ? (data.isochronous[ep][TUSB_DIR_OUT] ? USBFS_EP_R_RES_NYET : USBFS_EP_R_RES_ACK)
+                      : USBFS_EP_R_RES_NAK;
 #ifdef CH32_USBFS_EP4_MANUAL_TOG
       ep_rx_ctrl_set(ep, res);
 #endif
