@@ -118,7 +118,17 @@ __attribute__((naked)) __attribute__((used)) void USBHS_IRQHandler(void) {
 }
 
 // USBFS (OTG_FS): the startup vector table names it USBFS_IRQHandler
+// Weak hook for applications that drive this controller with their own device stack, e.g.
+// examples/dual/hid_cdc_bridge, which needs a second USB device (TinyUSB's device stack is
+// single instance). Leave it empty otherwise.
+void usbfs_isr_hook(void);
+
+__attribute__((weak)) void usbfs_isr_hook(void) {
+}
+
 __attribute__((interrupt)) void USBFS_IRQHandler(void) {
+  usbfs_isr_hook();
+
   #if CFG_TUD_ENABLED && CFG_TUD_WCH_USBIP_USBFS
   tud_int_handler(0);
   #endif
